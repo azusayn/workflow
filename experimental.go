@@ -54,6 +54,7 @@ func (e *Engine) loadWorkflowRun(ctx context.Context, model *store.WorkflowRun) 
 		pool,
 		convertToNodeExecutions(model.NodeExecutions),
 		nodeConfigs,
+		model.TraceCarrier,
 	)
 
 	e.mu.Lock()

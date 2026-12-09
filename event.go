@@ -188,6 +188,7 @@ func (e *Engine) handleWorkflowEvent(ctx context.Context, event *WorkflowEvent) 
 		return fmt.Errorf("failed to get node status for node %q", event.NodeID)
 	}
 
+	ctx = e.propagator.Extract(ctx, run.traceCarrier)
 	ctx = withNodeStatus(ctx, &exec.Status)
 	ctx = withNodeID(ctx, event.NodeID)
 	ctx = withWorkflowRun(ctx, run)
@@ -236,7 +237,12 @@ func (e *Engine) handleWorkflowEvent(ctx context.Context, event *WorkflowEvent) 
 
 	e.checkAndPurgeInactiveRun(run)
 
-	return e.schedule(ctx, run.nodeConfigs, run.id, event.NodeID)
+	return e.schedule(
+		ctx,
+		run.nodeConfigs,
+		run.id,
+		event.NodeID,
+	)
 }
 
 func (e *Engine) getRegisteredCallback(eventID string) (func(context.Context, any) error, error) {

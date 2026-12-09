@@ -80,11 +80,12 @@ type readyNodeTask struct {
 }
 
 type workflowRun struct {
-	engine      *Engine
-	id          string
-	pool        *VariablePool
-	executions  map[string]*NodeExecution
-	nodeConfigs map[string]*NodeConfig
+	engine       *Engine
+	id           string
+	pool         *VariablePool
+	executions   map[string]*NodeExecution
+	nodeConfigs  map[string]*NodeConfig
+	traceCarrier map[string]string
 	// TODO: use a dedicated struct to to manage workflow run locks.
 	mu sync.Mutex
 }
@@ -195,10 +196,11 @@ func (e *Engine) StartNodeExecutors(ctx context.Context) error {
 		for {
 			select {
 			case task := <-e.readyCh:
+				taskCtx := context.WithoutCancel(task.ctx)
 				logger := e.logger.With(slog.Any("workflow_run_id", task.workflowRunID), slog.Any("node_id", task.nodeID))
 				run, err := e.getWorkflowRun(task.workflowRunID)
 				if err != nil {
-					logger.ErrorContext(task.ctx, "failed to get workflow run", slog.Any("err", err))
+					logger.ErrorContext(taskCtx, "failed to get workflow run", slog.Any("err", err))
 					continue
 				}
 
@@ -207,18 +209,18 @@ func (e *Engine) StartNodeExecutors(ctx context.Context) error {
 					condition  Condition
 				)
 
-				execErr := run.execute(ctx, task.nodeID, &nodeStatus, &condition)
+				execErr := run.execute(taskCtx, task.nodeID, &nodeStatus, &condition)
 				if execErr != nil {
-					logger.ErrorContext(task.ctx, "failed to execute node", slog.Any("err", execErr))
+					logger.ErrorContext(taskCtx, "failed to execute node", slog.Any("err", execErr))
 				}
 
-				if err = run.reconcileNodeStatus(ctx, task.nodeID, &nodeStatus, condition, execErr); err != nil {
-					logger.ErrorContext(ctx, "failed to reconcile node status", slog.Any("err", err))
+				if err = run.reconcileNodeStatus(taskCtx, task.nodeID, &nodeStatus, condition, execErr); err != nil {
+					logger.ErrorContext(taskCtx, "failed to reconcile node status", slog.Any("err", err))
 					continue
 				}
 
-				if err := run.persistNodeState(ctx, task.nodeID, nodeStatus, execErr); err != nil {
-					logger.ErrorContext(ctx, "failed to persist node state", slog.Any("err", err))
+				if err := run.persistNodeState(taskCtx, task.nodeID, nodeStatus, execErr); err != nil {
+					logger.ErrorContext(taskCtx, "failed to persist node state", slog.Any("err", err))
 					continue
 				}
 
@@ -230,14 +232,14 @@ func (e *Engine) StartNodeExecutors(ctx context.Context) error {
 				case NodeStatusCompleted:
 
 				default:
-					logger.ErrorContext(task.ctx, "invalid node status", slog.Any("node_status", nodeStatus))
+					logger.ErrorContext(taskCtx, "invalid node status", slog.Any("node_status", nodeStatus))
 					continue
 				}
 
 				e.checkAndPurgeInactiveRun(run)
 
-				if err := e.schedule(task.ctx, run.nodeConfigs, task.workflowRunID, task.nodeID); err != nil {
-					logger.ErrorContext(task.ctx, "failed to schedule node", slog.Any("err", err))
+				if err := e.schedule(taskCtx, run.nodeConfigs, task.workflowRunID, task.nodeID); err != nil {
+					logger.ErrorContext(taskCtx, "failed to schedule node", slog.Any("err", err))
 				}
 
 			case <-ctx.Done():
@@ -352,6 +354,7 @@ func (e *Engine) recoverWorkflowRuns(ctx context.Context) error {
 			pool,
 			convertToNodeExecutions(workflowRunModel.NodeExecutions),
 			nodeConfigs,
+			workflowRunModel.TraceCarrier,
 		)
 		e.mu.Unlock()
 
@@ -512,10 +515,13 @@ func (w *Workflow) createWorkflowRun(ctx context.Context, pool *VariablePool, ex
 	w.engine.mu.Lock()
 	defer w.engine.mu.Unlock()
 
-	var workflowRunID string
+	var (
+		workflowRunID string
+		carrier       = make(map[string]string)
+	)
+	w.engine.propagator.Inject(ctx, carrier)
+
 	if err := w.engine.store.Transaction(ctx, func(ctx context.Context) error {
-		carrier := make(map[string]string)
-		w.engine.propagator.Inject(ctx, carrier)
 		var err error
 		workflowRunID, err = w.engine.store.CreateWorkflowRun(ctx, convertToStoreWorkflowRunModel(
 			w.ID,
@@ -534,6 +540,7 @@ func (w *Workflow) createWorkflowRun(ctx context.Context, pool *VariablePool, ex
 		pool,
 		executions,
 		w.NodeConfigs,
+		carrier,
 	)
 
 	return workflowRunID, nil
@@ -545,13 +552,15 @@ func newWorkflowRun(
 	pool *VariablePool,
 	executions map[string]*NodeExecution,
 	nodeConfigs map[string]*NodeConfig,
+	traceCarrier map[string]string,
 ) *workflowRun {
 	return &workflowRun{
-		engine:      engine,
-		id:          id,
-		pool:        pool,
-		executions:  executions,
-		nodeConfigs: nodeConfigs,
+		engine:       engine,
+		id:           id,
+		pool:         pool,
+		executions:   executions,
+		nodeConfigs:  nodeConfigs,
+		traceCarrier: traceCarrier,
 	}
 }
 
