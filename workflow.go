@@ -483,7 +483,11 @@ func (w *Workflow) Run(ctx context.Context, data map[string]any) (string, error)
 func (w *Workflow) run(ctx context.Context, data map[string]any) (string, error) {
 	pool := NewVariablePool(w.NodeConfigs)
 	for k, v := range data {
-		pool.Set(RootNodeID, k, v)
+		bytes, err := json.Marshal(v)
+		if err != nil {
+			return "", err
+		}
+		pool.Set(RootNodeID, k, bytes)
 	}
 
 	bytes, err := pool.Dump()

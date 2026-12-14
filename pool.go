@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	tagNameWorkflow   = "workflow"
-	tagOptionOptional = "optional"
+	tagWorkflow string = "workflow"
+	tagOptional string = "optional"
 )
 
 type VariablePool struct {
@@ -29,19 +29,23 @@ func NewVariablePool(nodeConfigs map[string]*NodeConfig) *VariablePool {
 }
 
 type VariableRecord struct {
-	NodeID string `json:"node_id"`
-	Key    string `json:"key"`
-	Value  any    `json:"value"`
+	NodeID string          `json:"node_id"`
+	Key    string          `json:"key"`
+	Value  json.RawMessage `json:"value"`
 }
 
 func (p *VariablePool) Dump() (json.RawMessage, error) {
 	var records []VariableRecord
 	p.values.Range(func(key, value any) bool {
-		k := key.(VariableKey)
+		// TODO: error handling.
+		var (
+			variableKey   = key.(VariableKey)
+			variableBytes = value.(json.RawMessage)
+		)
 		records = append(records, VariableRecord{
-			NodeID: k.NodeID,
-			Key:    k.Key,
-			Value:  value,
+			NodeID: variableKey.NodeID,
+			Key:    variableKey.Key,
+			Value:  variableBytes,
 		})
 		return true
 	})
@@ -57,13 +61,17 @@ func (p *VariablePool) Load(data []byte) error {
 		p.values.Delete(key)
 		return true
 	})
-	for _, entry := range records {
-		p.values.Store(VariableKey{NodeID: entry.NodeID, Key: entry.Key}, entry.Value)
+	for _, record := range records {
+		key := VariableKey{
+			NodeID: record.NodeID,
+			Key:    record.Key,
+		}
+		p.values.Store(key, record.Value)
 	}
 	return nil
 }
 
-func (p *VariablePool) Set(nodeID, key string, value any) {
+func (p *VariablePool) Set(nodeID, key string, value json.RawMessage) {
 	p.values.Store(VariableKey{NodeID: nodeID, Key: key}, value)
 }
 
@@ -72,7 +80,11 @@ func Set(ctx context.Context, nodeID, key string, value any) error {
 	if err != nil {
 		return err
 	}
-	workflowRun.pool.Set(nodeID, key, value)
+	bytes, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	workflowRun.pool.Set(nodeID, key, bytes)
 	return nil
 }
 
@@ -95,29 +107,30 @@ func Get[T any](ctx context.Context, key string) (T, error) {
 	if !ok {
 		return zero, fmt.Errorf("failed to find input %s for node %s", key, nodeID)
 	}
-	variableKey := VariableKey{NodeID: sourceNodeID, Key: key}
-	value, ok := workflowRun.pool.values.Load(variableKey)
+
+	variableKey := VariableKey{
+		NodeID: sourceNodeID,
+		Key:    key,
+	}
+	bytes, ok := workflowRun.pool.values.Load(variableKey)
 	if !ok {
 		return zero, fmt.Errorf("failed to find value for workflow key %+v", variableKey)
 	}
-	if typedValue, ok := value.(T); ok {
-		return typedValue, nil
+	raw, ok := bytes.(json.RawMessage)
+	if !ok {
+		return zero, errors.New("failed to convert variable bytes to json.RawMessage")
+	}
+	var value T
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return zero, err
 	}
 
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return zero, fmt.Errorf("workflow input %s.%s (type %T) marshal failed: %w", nodeID, key, value, err)
-	}
-	var typedValue T
-	if err := json.Unmarshal(raw, &typedValue); err != nil {
-		return zero, fmt.Errorf("workflow input %s.%s has unexpected type %T: %w", nodeID, key, value, err)
-	}
-	return typedValue, nil
+	return value, nil
 }
 
 func Bind(ctx context.Context, input any) error {
-	val := reflect.ValueOf(input)
-	if val.Kind() != reflect.Pointer || val.Elem().Kind() != reflect.Struct {
+	pointerValue := reflect.ValueOf(input)
+	if pointerValue.Kind() != reflect.Pointer || pointerValue.Elem().Kind() != reflect.Struct {
 		return errors.New("input must be a pointer to a struct")
 	}
 
@@ -130,67 +143,56 @@ func Bind(ctx context.Context, input any) error {
 		return err
 	}
 
-	config, ok := workflowRun.nodeConfigs[nodeID]
+	nodeConfig, ok := workflowRun.nodeConfigs[nodeID]
 	if !ok {
 		return fmt.Errorf("failed to find input config for node %s", nodeID)
 	}
 
-	structValue := val.Elem()
+	structValue := pointerValue.Elem()
 	structType := structValue.Type()
 
 	for i := 0; i < structType.NumField(); i++ {
 		field := structType.Field(i)
-		tagValue := field.Tag.Get(tagNameWorkflow)
-		if tagValue == "" {
+		workflowTag := field.Tag.Get(tagWorkflow)
+		if workflowTag == "" {
 			continue
 		}
+		tagParts := strings.Split(workflowTag, ",")
+		if len(tagParts) < 1 {
+			return fmt.Errorf("invalid workflow tag %q", workflowTag)
+		}
+		variableName := tagParts[0]
+		isOptional := len(tagParts) > 1 && tagParts[1] == tagOptional
 
-		parts := strings.Split(tagValue, ",")
-		tag := parts[0]
-		optional := false
-		if len(parts) > 1 && parts[1] == tagOptionOptional {
-			optional = true
+		sourceNodeID, ok := nodeConfig.Inputs[variableName]
+		if !ok {
+			return fmt.Errorf("failed to find source node for variable %q", variableName)
 		}
 
-		sourceNodeID, ok := config.Inputs[tag]
-		if !ok {
-			if optional {
-				continue
-			}
-			return fmt.Errorf("failed to find input %s for node %s (field %s)", tag, nodeID, field.Name)
+		variableKey := VariableKey{
+			NodeID: sourceNodeID,
+			Key:    variableName,
 		}
-
-		variableKey := VariableKey{NodeID: sourceNodeID, Key: tag}
-		value, ok := workflowRun.pool.values.Load(variableKey)
+		variable, ok := workflowRun.pool.values.Load(variableKey)
 		if !ok {
-			if optional {
+			if isOptional {
 				continue
 			}
-			return fmt.Errorf("failed to find value for workflow key %+v (field %s)", variableKey, field.Name)
+			return fmt.Errorf("failed to find value for variable key %+v", variableKey)
+		}
+		variableRaw, ok := variable.(json.RawMessage)
+		if !ok {
+			return errors.New("pool variable must be of type json.RawMessage")
 		}
 
 		fieldValue := structValue.Field(i)
 		if !fieldValue.CanSet() {
-			continue
+			return fmt.Errorf("field %q cannot be set", field.Name)
 		}
 
-		valToSet := reflect.ValueOf(value)
-		if valToSet.IsValid() && valToSet.Type().AssignableTo(fieldValue.Type()) {
-			fieldValue.Set(valToSet)
-			continue
+		if err := json.Unmarshal(variableRaw, fieldValue.Addr().Interface()); err != nil {
+			return fmt.Errorf("failed to unmarshal raw variable %q to struct field: %w", variableName, err)
 		}
-
-		raw, err := json.Marshal(value)
-		if err != nil {
-			return fmt.Errorf("workflow input %s.%s (type %T) marshal for field %s failed: %w",
-				nodeID, tag, value, field.Name, err)
-		}
-		dest := reflect.New(fieldValue.Type())
-		if err := json.Unmarshal(raw, dest.Interface()); err != nil {
-			return fmt.Errorf("workflow input %s.%s (type %T) is not assignable to field %s (type %s): %w",
-				nodeID, tag, value, field.Name, fieldValue.Type(), err)
-		}
-		fieldValue.Set(dest.Elem())
 	}
 
 	return nil
