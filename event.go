@@ -183,29 +183,12 @@ func (e *Engine) handleWorkflowEvent(ctx context.Context, event *WorkflowEvent) 
 	if err != nil {
 		return err
 	}
-	exec, ok := run.executions[event.NodeID]
-	if !ok {
-		return fmt.Errorf("failed to get node status for node %q", event.NodeID)
+	ctx, exec, paused, err := e.runEventCallback(ctx, run, event, callback)
+	if err != nil {
+		return err
 	}
-
-	ctx = e.propagator.Extract(ctx, run.traceCarrier)
-	ctx = withNodeStatus(ctx, &exec.Status)
-	ctx = withNodeID(ctx, event.NodeID)
-	ctx = withWorkflowRun(ctx, run)
-	if err := callback(ctx, event.Payload); err != nil {
-		exec.Err = err
-		exec.Status = NodeStatusFailed
-	}
-
-	switch exec.Status {
-	case NodeStatusPause:
+	if paused {
 		return nil
-
-	case NodeStatusFailed,
-		NodeStatusCompleted:
-
-	default:
-		return fmt.Errorf("invalid node status %q after resuming", exec.Status)
 	}
 
 	if err := e.unsubscribeEvent(ctx, event.WorkflowRunID, event.NodeID, event.ID); err != nil {
@@ -243,6 +226,42 @@ func (e *Engine) handleWorkflowEvent(ctx context.Context, event *WorkflowEvent) 
 		run.id,
 		event.NodeID,
 	)
+}
+
+func (e *Engine) runEventCallback(
+	ctx context.Context,
+	run *workflowRun,
+	event *WorkflowEvent,
+	callback func(context.Context, any) error,
+) (context.Context, *NodeExecution, bool, error) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+
+	exec, ok := run.executions[event.NodeID]
+	if !ok {
+		return ctx, nil, false, fmt.Errorf("failed to get node status for node %q", event.NodeID)
+	}
+
+	ctx = e.propagator.Extract(ctx, run.traceCarrier)
+	ctx = withNodeStatus(ctx, &exec.Status)
+	ctx = withNodeID(ctx, event.NodeID)
+	ctx = withWorkflowRun(ctx, run)
+	if err := callback(ctx, event.Payload); err != nil {
+		exec.Err = err
+		exec.Status = NodeStatusFailed
+	}
+
+	switch exec.Status {
+	case NodeStatusPause:
+		return ctx, exec, true, nil
+
+	case NodeStatusFailed,
+		NodeStatusCompleted:
+
+	default:
+		return ctx, nil, false, fmt.Errorf("invalid node status %q after resuming", exec.Status)
+	}
+	return ctx, exec, false, nil
 }
 
 func (e *Engine) getRegisteredCallback(eventID string) (func(context.Context, any) error, error) {
