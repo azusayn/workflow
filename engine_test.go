@@ -1004,3 +1004,25 @@ func TestEngineConditionCheckerResumesPausedNode(t *testing.T) {
 		t.Fatalf("wait status = %q, want completed", status)
 	}
 }
+
+func TestResubscribeAfterUnsubscribe(t *testing.T) {
+	ctx := context.Background()
+	e := NewEngine()
+	cond := Condition{EventID: "evt"}
+
+	if err := e.subscribeEvent(ctx, "run-1", "node-1", cond); err != nil {
+		t.Fatalf("first subscribeEvent: %v", err)
+	}
+	if err := e.subscribeEvent(ctx, "run-1", "node-1", cond); err == nil {
+		t.Fatal("duplicate subscribeEvent: want error")
+	}
+	if err := e.unsubscribeEvent(ctx, "run-1", "node-1", "evt"); err != nil {
+		t.Fatalf("unsubscribeEvent: %v", err)
+	}
+	if _, ok := e.subscriberMap[buildSubscriberID("run-1", "node-1")]; ok {
+		t.Fatal("unsubscribeEvent left empty entry in subscriberMap")
+	}
+	if err := e.subscribeEvent(ctx, "run-1", "node-1", cond); err != nil {
+		t.Fatalf("resubscribe after unsubscribeEvent: %v", err)
+	}
+}

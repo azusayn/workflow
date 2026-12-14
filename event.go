@@ -279,7 +279,7 @@ func (e *Engine) subscribeEvent(ctx context.Context, workflowRunID string, nodeI
 
 	subscriberID := buildSubscriberID(workflowRunID, nodeID)
 
-	if _, ok := e.subscriberMap[subscriberID]; ok {
+	if len(e.subscriberMap[subscriberID]) > 0 {
 		return fmt.Errorf("subscriber %s already subscribed", subscriberID)
 	}
 
@@ -317,6 +317,9 @@ func (e *Engine) unsubscribeEvent(ctx context.Context, workflowRunID, nodeID, ev
 		return fmt.Errorf("subscriber %s not found", subscriberID)
 	}
 	delete(e.subscriberMap[subscriberID], eventID)
+	if len(e.subscriberMap[subscriberID]) == 0 {
+		delete(e.subscriberMap, subscriberID)
+	}
 	delete(e.activeConditions, subscriberID)
 
 	eventIDs := collectEventIDs(e.subscriberMap, subscriberID)

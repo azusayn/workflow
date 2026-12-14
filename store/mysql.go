@@ -124,6 +124,9 @@ SELECT subscriber_id, event_ids FROM subscriber_events
 		if err != nil {
 			return nil, err
 		}
+		if len(ids) == 0 {
+			continue
+		}
 		set := make(map[string]struct{}, len(ids))
 		for _, id := range ids {
 			set[id] = struct{}{}
