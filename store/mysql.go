@@ -38,7 +38,7 @@ func (s *MySQLStore) Schema() []string {
 		`CREATE TABLE IF NOT EXISTS workflow_runs (
     id VARCHAR(64) NOT NULL PRIMARY KEY,
     workflow_id VARCHAR(64) NOT NULL,
-    data TEXT NOT NULL,
+    data MEDIUMTEXT NOT NULL,
     completed_nodes INT NOT NULL DEFAULT 0,
     trace_carrier TEXT NOT NULL,
     created_at DATETIME(3) NOT NULL,
